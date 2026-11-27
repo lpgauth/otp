@@ -489,6 +489,10 @@ negotiated_protocol(ConnectionPid) ->
 ktls_handover(ConnectionPid) ->
     call(ConnectionPid, ktls_handover).
 
+ktls_empty_record_buffer(<<>>) -> true;
+ktls_empty_record_buffer({_, {_, 0, _}}) -> true;
+ktls_empty_record_buffer(_) -> false.
+
 dist_handshake_complete(ConnectionPid, DHandle) ->
     gen_statem:cast(ConnectionPid, {dist_handshake_complete, DHandle}).
 
@@ -630,6 +634,12 @@ connection({call, From}, ktls_handover, #state{
     },
     ssl_options = #{ktls := true},
     socket_options = SocketOpts,
+    protocol_buffers = #protocol_buffers{
+        tls_record_buffer = RecordBuffer,
+        tls_cipher_texts = CipherTexts
+    },
+    protocol_specific = PSpec,
+    user_data_buffer = {Front, _, Rear},
     connection_states = #{
         current_write := #{
             security_parameters := #security_parameters{cipher_suite = CipherSuite},
@@ -641,23 +651,41 @@ connection({call, From}, ktls_handover, #state{
             sequence_number := ReadSeq
         }
     }
-}) ->
-    Reply = case Transport:controlling_process(Socket, Pid) of
-        ok ->
-            {ok, #{
-                socket => Socket,
-                tls_version => TlsVersion,
-                cipher_suite => CipherSuite,
-                socket_options => SocketOpts,
-                write_state => WriteState,
-                write_seq => WriteSeq,
-                read_state => ReadState,
-                read_seq => ReadSeq
-            }};
-        {error, Reason} ->
-            {error, Reason}
+} = State) ->
+    case maps:get(sel_info, PSpec, undefined) of
+        undefined -> ok;
+        SI -> _ = Transport:cancel(Socket, SI)
     end,
-    {stop_and_reply, {shutdown, ktls}, [{reply, From, Reply}]};
+    %% Bytes of a record that is not yet decrypted were read from the
+    %% socket, so the kernel cannot decrypt that record.
+    Pending = CipherTexts =/= [] orelse not ktls_empty_record_buffer(RecordBuffer),
+    Reply = case Pending of
+        true ->
+            {error, ktls_pending_record};
+        false ->
+            case Transport:controlling_process(Socket, Pid) of
+                ok ->
+                    {ok, #{
+                        socket => Socket,
+                        tls_version => TlsVersion,
+                        cipher_suite => CipherSuite,
+                        socket_options => SocketOpts,
+                        write_state => WriteState,
+                        write_seq => WriteSeq,
+                        read_state => ReadState,
+                        read_seq => ReadSeq,
+                        user_data => iolist_to_binary([Front | lists:reverse(Rear)])
+                    }};
+                {error, Reason} ->
+                    {error, Reason}
+            end
+    end,
+    case Reply of
+        {ok, _} ->
+            {stop_and_reply, {shutdown, ktls}, [{reply, From, Reply}]};
+        {error, _} ->
+            {keep_state, State, [{reply, From, Reply}]}
+    end;
 connection({call, From}, Msg, State) ->
     handle_call(Msg, From, ?STATE(connection), State);
 connection(cast, {dist_handshake_complete, DHandle},
