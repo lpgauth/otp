@@ -651,7 +651,7 @@ connection({call, From}, ktls_handover, #state{
             sequence_number := ReadSeq
         }
     }
-} = State) ->
+}) ->
     case maps:get(sel_info, PSpec, undefined) of
         undefined -> ok;
         SI -> _ = Transport:cancel(Socket, SI)
@@ -680,12 +680,7 @@ connection({call, From}, ktls_handover, #state{
                     {error, Reason}
             end
     end,
-    case Reply of
-        {ok, _} ->
-            {stop_and_reply, {shutdown, ktls}, [{reply, From, Reply}]};
-        {error, _} ->
-            {keep_state, State, [{reply, From, Reply}]}
-    end;
+    {stop_and_reply, {shutdown, ktls}, [{reply, From, Reply}]};
 connection({call, From}, Msg, State) ->
     handle_call(Msg, From, ?STATE(connection), State);
 connection(cast, {dist_handshake_complete, DHandle},
